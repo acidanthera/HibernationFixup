@@ -8,6 +8,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <libkern/c++/OSNumber.h>
 
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_efi.hpp>
@@ -31,12 +32,10 @@
 static HBFX *callbackHBFX = nullptr;
 
 static const char *kextIOPCIFamilyPath[]   { "/System/Library/Extensions/IOPCIFamily.kext/IOPCIFamily" };
-static const char *kextAppleRTCPath[]      { "/System/Library/Extensions/AppleRTC.kext/Contents/MacOS/AppleRTC" };
 static const char *kextX86PlatformPlugin[] { "/System/Library/Extensions/IOPlatformPluginFamily.kext/Contents/PlugIns/X86PlatformPlugin.kext/Contents/MacOS/X86PlatformPlugin" };
 
 static KernelPatcher::KextInfo kextList[] {
 	{"com.apple.iokit.IOPCIFamily",        kextIOPCIFamilyPath,   arrsize(kextIOPCIFamilyPath),   {true}, {}, KernelPatcher::KextInfo::Unloaded},
-	{"com.apple.driver.AppleRTC",          kextAppleRTCPath,      arrsize(kextAppleRTCPath),      {true}, {}, KernelPatcher::KextInfo::Unloaded},
 	{"com.apple.driver.X86PlatformPlugin", kextX86PlatformPlugin, arrsize(kextX86PlatformPlugin), {true}, {}, KernelPatcher::KextInfo::Unloaded}
 };
 
@@ -179,15 +178,28 @@ IOReturn HBFX::IOHibernateSystemWake(void)
 	
 	if (wakeType)
 	{
-		if (wakeType->isEqualTo(kIOPMrootDomainWakeTypeLowBattery) || wakeType->isEqualTo(kIOPMRootDomainWakeTypeSleepTimer) ||
-			wakeType->isEqualTo(kIOPMRootDomainWakeTypeMaintenance) || wakeType->isEqualTo(kIOPMRootDomainWakeTypeSleepService))
+		bool lowBatteryWake = wakeType->isEqualTo(kIOPMrootDomainWakeTypeLowBattery);
+		bool standbyWake = wakeType->isEqualTo(kIOPMRootDomainWakeTypeSleepTimer) ||
+			wakeType->isEqualTo(kIOPMRootDomainWakeTypeMaintenance) || wakeType->isEqualTo(kIOPMRootDomainWakeTypeSleepService);
+		if (lowBatteryWake || standbyWake)
 		{
-			callbackHBFX->sleepServiceWake = true;
-			DBGLOG("HBFX", "IOHibernateSystemWake: Maintenance/SleepService wake");
+			struct timeval wakeTime;
+			microtime(&wakeTime);
+			bool deadlineReached = callbackHBFX->standbyDeadlineSet && wakeTime.tv_sec >= callbackHBFX->standbyDeadline;
+			callbackHBFX->sleepServiceWake = lowBatteryWake || deadlineReached;
+			DBGLOG("HBFX", "IOHibernateSystemWake: standby wake, deadline reached: %d, target: %lld, now: %lld",
+				   deadlineReached, callbackHBFX->standbyDeadline, static_cast<long long>(wakeTime.tv_sec));
 			uint32_t standby_delay = 0;
 			bool pmset_default_mode = false;
 			if (callbackHBFX->isStandbyEnabled(IOService::getPMRootDomain(), standby_delay, pmset_default_mode) && pmset_default_mode && callbackHBFX->nextSleepTimer)
 				callbackHBFX->nextSleepTimer->setTimeoutMS(20000);
+		}
+		else if (wakeType->isEqualTo(kIOPMRootDomainWakeTypeUser) || wakeType->isEqualTo(kIOPMRootDomainWakeTypeAlarm) ||
+				wakeType->isEqualTo(kIOPMRootDomainWakeTypeHIDActivity) || wakeType->isEqualTo(kIOPMRootDomainWakeTypeNotification)) {
+			callbackHBFX->standbyDeadline = 0;
+			callbackHBFX->standbyDeadlineSet = false;
+			callbackHBFX->standbySleepStart = 0;
+			callbackHBFX->standbySleepStartSet = false;
 		}
 	}
 	
@@ -231,6 +243,10 @@ void HBFX::IOPMrootDomain_requestFullWake(IOPMrootDomain* that, uint32_t reason)
 		callbackHBFX->latestHibernateMode = 0;
 		callbackHBFX->latestStandbyDelay  = 0;
 		callbackHBFX->latestPoweroffDelay = 0;
+		callbackHBFX->standbyDeadline     = 0;
+		callbackHBFX->standbyDeadlineSet  = false;
+		callbackHBFX->standbySleepStart   = 0;
+		callbackHBFX->standbySleepStartSet = false;
 		callbackHBFX->sleepPhase          = -1;
 		callbackHBFX->sleepFactors        = 0;
 		callbackHBFX->sleepReason         = 0;
@@ -269,13 +285,10 @@ IOReturn HBFX::IOPMrootDomain_setMaintenanceWakeCalendar(IOPMrootDomain* that, c
 		struct tm tm;
 		struct timeval tv;
 		microtime(&tv);
-		
-		gmtime_r(tv.tv_sec, &tm);
-		DBGLOG("HBFX", "Current time: %02d.%02d.%04d %02d:%02d:%02d", tm.tm_mday, tm.tm_mon, tm.tm_year, tm.tm_hour, tm.tm_min, tm.tm_sec);
-
-        tv.tv_sec += standby_delay;
-		gmtime_r(tv.tv_sec, &tm);
-		DBGLOG("HBFX", "Postpone maintenance wake to: %02d.%02d.%04d %02d:%02d:%02d", tm.tm_mday, tm.tm_mon, tm.tm_year, tm.tm_hour, tm.tm_min, tm.tm_sec);
+		int64_t wakeDeadline = callbackHBFX->standbyDeadlineSet ? callbackHBFX->standbyDeadline : tv.tv_sec + standby_delay;
+		gmtime_r(wakeDeadline, &tm);
+		DBGLOG("HBFX", "Set maintenance wake to standby deadline: %02d.%02d.%04d %02d:%02d:%02d",
+			   tm.tm_mday, tm.tm_mon, tm.tm_year, tm.tm_hour, tm.tm_min, tm.tm_sec);
 
 		IOPMCalendarStruct overriden_calendar { static_cast<UInt32>(tm.tm_year), static_cast<UInt8>(tm.tm_mon), static_cast<UInt8>(tm.tm_mday),
 												static_cast<UInt8>(tm.tm_hour), static_cast<UInt8>(tm.tm_min), static_cast<UInt8>(tm.tm_sec), calendar->selector };
@@ -286,43 +299,6 @@ IOReturn HBFX::IOPMrootDomain_setMaintenanceWakeCalendar(IOPMrootDomain* that, c
 		result = FunctionCast(IOPMrootDomain_setMaintenanceWakeCalendar, callbackHBFX->orgIOPMrootDomain_setMaintenanceWakeCalendar)(that, calendar);
 
 	return result;
-}
-
-//==============================================================================
-
-IOReturn HBFX::AppleRTC_setupDateTimeAlarm(void *that, void* rtcDateTime)
-{
-	DBGLOG("HBFX", "AppleRTC::setupDateTimeAlarm is called, set alarm to seconds: %lld", callbackHBFX->convertDateTimeToSeconds(rtcDateTime));
-
-	if (callbackHBFX->sleepServiceWake) {
-		DBGLOG("HBFX", "AppleRTC::setupDateTimeAlarm called after sleepServiceWake is set");
-		return KERN_SUCCESS;
-	}
-	
-	IOPMrootDomain * pmRootDomain = reinterpret_cast<IOService*>(that)->getPMRootDomain();
-	if (pmRootDomain) {
-		uint32_t standby_delay = 0;
-		bool pmset_default_mode = false;
-		if (callbackHBFX->isStandbyEnabled(pmRootDomain, standby_delay, pmset_default_mode) && pmset_default_mode && standby_delay != 0)
-		{
-			struct tm tm;
-			struct timeval tv;
-			microtime(&tv);
-			
-			gmtime_r(tv.tv_sec, &tm);
-			DBGLOG("HBFX", "Current time: %02d.%02d.%04d %02d:%02d:%02d", tm.tm_mday, tm.tm_mon, tm.tm_year, tm.tm_hour, tm.tm_min, tm.tm_sec);
-
-			tv.tv_sec += standby_delay;
-			gmtime_r(tv.tv_sec, &tm);
-			DBGLOG("HBFX", "Postpone RTC wake to: %02d.%02d.%04d %02d:%02d:%02d", tm.tm_mday, tm.tm_mon, tm.tm_year, tm.tm_hour, tm.tm_min, tm.tm_sec);
-			
-			callbackHBFX->convertSecondsToDateTime(tv.tv_sec, rtcDateTime);
-		}
-	}
-	else
-		SYSLOG("HBFX", "IOPMrootDomain cannot be obtained from AppleRTC");
-
-	return FunctionCast(AppleRTC_setupDateTimeAlarm, callbackHBFX->orgAppleRTC_setupDateTimeAlarm)(that, rtcDateTime);
 }
 
 //==============================================================================
@@ -345,9 +321,38 @@ IOReturn HBFX::X86PlatformPlugin_sleepPolicyHandler(void * target, IOPMSystemSle
 	DBGLOG("HBFX", "X86PlatformPlugin_sleepPolicyHandler ecWakeTimer: %d, ecPoweroffTimer: %d", params->ecWakeTimer, params->ecPoweroffTimer);
 	callbackHBFX->latestHibernateMode = vars->hibernateMode;
 	callbackHBFX->latestStandbyDelay  = vars->standbyDelay;
-	if (vars->standbyTimer > callbackHBFX->latestStandbyDelay)
-		callbackHBFX->latestStandbyDelay = vars->standbyTimer;
 	callbackHBFX->latestPoweroffDelay = vars->poweroffDelay;
+
+	IOPMrootDomain *pmRootDomain = IOService::getPMRootDomain();
+	OSNumber *lowStandbyDelay = pmRootDomain ? OSDynamicCast(OSNumber, pmRootDomain->getProperty(kHBFXStandbyDelayKey)) : nullptr;
+	OSNumber *highStandbyDelay = pmRootDomain ? OSDynamicCast(OSNumber, pmRootDomain->getProperty(kHBFXHighStandbyDelayKey)) : nullptr;
+	OSNumber *standbyThreshold = pmRootDomain ? OSDynamicCast(OSNumber, pmRootDomain->getProperty(kHBFXStandbyBatteryThresholdKey)) : nullptr;
+	uint32_t configuredLowDelay = 0;
+	uint32_t configuredHighDelay = 0;
+	uint32_t configuredThreshold = standbyThreshold ? standbyThreshold->unsigned32BitValue() : 50;
+	bool hasLowDelay = callbackHBFX->getPMSettingNumber(kHBFXStandbyDelayKey, configuredLowDelay);
+	bool hasHighDelay = callbackHBFX->getPMSettingNumber(kHBFXHighStandbyDelayKey, configuredHighDelay);
+	bool hasThreshold = standbyThreshold || callbackHBFX->getPMSettingNumber(kHBFXStandbyBatteryThresholdKey, configuredThreshold);
+	if (!hasLowDelay && lowStandbyDelay) {
+		configuredLowDelay = lowStandbyDelay->unsigned32BitValue();
+		hasLowDelay = true;
+	}
+	if (!hasHighDelay && highStandbyDelay) {
+		configuredHighDelay = highStandbyDelay->unsigned32BitValue();
+		hasHighDelay = true;
+	}
+	if (hasLowDelay && hasHighDelay) {
+		uint32_t threshold = hasThreshold ? configuredThreshold : 50;
+		IOPMPowerSource *powerSource = callbackHBFX->getPowerSource();
+		bool useHighStandbyDelay = !powerSource || !powerSource->batteryInstalled() || powerSource->externalConnected() ||
+			static_cast<uint32_t>(powerSource->capacityPercentRemaining()) > threshold;
+		callbackHBFX->latestStandbyDelay = useHighStandbyDelay ? configuredHighDelay : configuredLowDelay;
+		DBGLOG("HBFX", "Selected %s standby delay: %u seconds (low: %u, high: %u, battery threshold: %u%%)",
+			   useHighStandbyDelay ? "high" : "low", callbackHBFX->latestStandbyDelay, configuredLowDelay, configuredHighDelay, threshold);
+	} else {
+		DBGLOG("HBFX", "Standby PM settings unavailable (low: %d, high: %d); using sleep policy delay: %u seconds",
+			   hasLowDelay, hasHighDelay, callbackHBFX->latestStandbyDelay);
+	}
 	callbackHBFX->sleepPhase          = vars->sleepPhase;
 	if (vars->sleepPhase == kIOPMSleepPhase0)
 	{
@@ -366,6 +371,34 @@ IOReturn HBFX::X86PlatformPlugin_sleepPolicyHandler(void * target, IOPMSystemSle
 	while (callbackHBFX->isStandbyEnabled(IOService::getPMRootDomain(), standby_delay, pmset_default_mode) && pmset_default_mode &&
 		   (params->sleepType == kIOPMSleepTypeDeepIdle || params->sleepType == kIOPMSleepTypeStandby || params->sleepType == kIOPMSleepTypeNormalSleep))
 	{
+		if (!callbackHBFX->standbySleepStartSet) {
+			struct timeval sleepStart;
+			microtime(&sleepStart);
+			callbackHBFX->standbySleepStart = sleepStart.tv_sec;
+			callbackHBFX->standbySleepStartSet = true;
+		}
+		// standbyDelay may report standbydelaylow even when XNU's effective
+		// timer is standbydelayhigh. Prefer the timer XNU calculated for this
+		// sleep. It becomes available after the initial policy callback.
+		if (!callbackHBFX->standbyDeadlineSet && vars->standbyTimer != 0) {
+			callbackHBFX->standbyDeadline = callbackHBFX->standbySleepStart + vars->standbyTimer;
+			callbackHBFX->standbyDeadlineSet = true;
+			callbackHBFX->wakeCalendarSet = false;
+			DBGLOG("HBFX", "Standby deadline set to %lld (%u seconds from XNU standbyTimer)",
+				   callbackHBFX->standbyDeadline, vars->standbyTimer);
+		} else if (!callbackHBFX->standbyDeadlineSet && standby_delay == 0) {
+			callbackHBFX->standbyDeadline = callbackHBFX->standbySleepStart;
+			callbackHBFX->standbyDeadlineSet = true;
+			callbackHBFX->wakeCalendarSet = false;
+			DBGLOG("HBFX", "Standby deadline set to sleep start because standby delay is zero");
+		} else if (!callbackHBFX->standbyDeadlineSet && vars->sleepPhase >= kIOPMSleepPhase2) {
+			callbackHBFX->standbyDeadline = callbackHBFX->standbySleepStart + callbackHBFX->latestStandbyDelay;
+			callbackHBFX->standbyDeadlineSet = true;
+			callbackHBFX->wakeCalendarSet = false;
+			DBGLOG("HBFX", "Standby deadline set to %lld (%u seconds fallback; XNU standbyTimer unavailable)",
+				   callbackHBFX->standbyDeadline, callbackHBFX->latestStandbyDelay);
+		}
+
 		IOPMPowerSource *power_source = callbackHBFX->getPowerSource();
 		if (power_source && power_source->batteryInstalled()) {
 			bool whenExternalPowerIsDisconnected = (autoHibernateMode & Configuration::WhenExternalPowerIsDisconnected);
@@ -438,15 +471,16 @@ IOReturn HBFX::X86PlatformPlugin_sleepPolicyHandler(void * target, IOPMSystemSle
 				callbackHBFX->explicitlyCallSetMaintenanceWakeCalendar();
 		}
 
-#ifdef DEBUG
 		struct timeval current_time;
 		microtime(&current_time);
+#ifdef DEBUG
 		struct tm tm;
 		gmtime_r(current_time.tv_sec, &tm);
 #endif
-		
+		bool standbyDeadlineReached = callbackHBFX->standbyDeadlineSet && current_time.tv_sec >= callbackHBFX->standbyDeadline;
 		bool doNotOverrideWakeUpTime = (ADDPR(hbfx_config).autoHibernateMode & Configuration::DoNotOverrideWakeUpTime);
-		bool setupHibernate = (forceHibernate || !callbackHBFX->wakeCalendarSet || callbackHBFX->sleepServiceWake || standby_delay == 0);
+		bool setupHibernate = (forceHibernate || callbackHBFX->sleepServiceWake || standby_delay == 0 ||
+			(standbyDeadlineReached && !callbackHBFX->wakeCalendarSet));
 		if (setupHibernate && doNotOverrideWakeUpTime && !forceHibernate)
 		{
 			if (vars->standbyTimer != 0)
@@ -462,8 +496,8 @@ IOReturn HBFX::X86PlatformPlugin_sleepPolicyHandler(void * target, IOPMSystemSle
 			}
 		}
 
-		DBGLOG("HBFX", "Auto hibernate: setupHibernate %d, wakeCalendarSet %d, sleepServiceWake %d, standby_delay %d",
-			   setupHibernate, callbackHBFX->wakeCalendarSet, callbackHBFX->sleepServiceWake, standby_delay);
+		DBGLOG("HBFX", "Auto hibernate: setupHibernate %d, wakeCalendarSet %d, sleepServiceWake %d, standby_delay %d, deadlineReached %d",
+			   setupHibernate, callbackHBFX->wakeCalendarSet, callbackHBFX->sleepServiceWake, standby_delay, standbyDeadlineReached);
 
 		if ((callbackHBFX->sleepPhase < kIOPMSleepPhase2) && setupHibernate)
 		{
@@ -666,6 +700,12 @@ void HBFX::processKernel(KernelPatcher &patcher)
 		}
 		
 		if (autoHibernateModeEnabled || whenBatteryIsAtWarnLevel || whenBatteryAtCriticalLevel || minimalRemainingCapacity != 0) {
+			copyPMSetting = reinterpret_cast<t_copyPMSetting>(patcher.solveSymbol(KernelPatcher::KernelID, "__ZN14IOPMrootDomain13copyPMSettingEP8OSSymbol"));
+			if (!copyPMSetting) {
+				DBGLOG("HBFX", "copyPMSetting is unavailable; will fall back to sleep policy standbyDelay");
+				patcher.clearError();
+			}
+
 			const auto* io_hib_system_sleep = (getKernelVersion() >= KernelVersion::Sequoia) ? "__Z22IOHibernateSystemSleepv" : "_IOHibernateSystemSleep";
 			const auto* io_hib_system_wake  = (getKernelVersion() >= KernelVersion::Sequoia) ? "__Z21IOHibernateSystemWakev"  : "_IOHibernateSystemWake";
 			KernelPatcher::RouteRequest requests[] = {
@@ -807,7 +847,6 @@ void HBFX::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t a
 		if (!ADDPR(hbfx_config).dumpNvram && emulatedNVRAM)
 			ADDPR(hbfx_config).dumpNvram = true;
 		bool autoHibernateModeEnabled = (ADDPR(hbfx_config).autoHibernateMode & Configuration::EnableAutoHibernation);
-		bool doNotOverrideWakeUpTime = (ADDPR(hbfx_config).autoHibernateMode & Configuration::DoNotOverrideWakeUpTime);
 		
 		for (size_t i = 0; i < arrsize(kextList); i++)
 		{
@@ -826,32 +865,7 @@ void HBFX::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t a
 					progressState |= ProcessingState::IOPCIFamilyRouted;
 				}
 				
-				if (autoHibernateModeEnabled && i == 1 && !(progressState & ProcessingState::AppleRTCRouted) && !doNotOverrideWakeUpTime)
-				{
-					convertDateTimeToSeconds = reinterpret_cast<t_convertDateTimeToSeconds>(patcher.solveSymbol(index, "__ZL24convertDateTimeToSecondsPK11RTCDateTime"));
-					if (!convertDateTimeToSeconds) {
-						SYSLOG("HBFX", "failed to resolve __ZL24convertDateTimeToSecondsPK11RTCDateTime %d", patcher.getError());
-						patcher.clearError();
-					}
-
-					convertSecondsToDateTime = reinterpret_cast<t_convertSecondsToDateTime>(patcher.solveSymbol(index, "__ZL24convertSecondsToDateTimelP11RTCDateTime"));
-					if (!convertSecondsToDateTime) {
-						SYSLOG("HBFX", "failed to resolve __ZL24convertSecondsToDateTimelP11RTCDateTime %d", patcher.getError());
-						patcher.clearError();
-					}
-					
-					if (convertDateTimeToSeconds && convertSecondsToDateTime) {
-						KernelPatcher::RouteRequest request
-							{"__ZN8AppleRTC18setupDateTimeAlarmEPK11RTCDateTime", AppleRTC_setupDateTimeAlarm, orgAppleRTC_setupDateTimeAlarm};
-						
-						if (!patcher.routeMultiple(index, &request, 1, address, size))
-							SYSLOG("HBFX", "patcher.routeMultiple for %s is failed with error %d", request.symbol, patcher.getError());
-						patcher.clearError();
-					}
-					progressState |= ProcessingState::AppleRTCRouted;
-				}
-				
-				if (autoHibernateModeEnabled && i == 2 && !(progressState & ProcessingState::X86PluginRouted))
+				if (autoHibernateModeEnabled && i == 1 && !(progressState & ProcessingState::X86PluginRouted))
 				{
 					KernelPatcher::RouteRequest request
 						{"__ZN17X86PlatformPlugin18sleepPolicyHandlerEPK30IOPMSystemSleepPolicyVariablesP25IOPMSystemSleepParameters", X86PlatformPlugin_sleepPolicyHandler, orgX86PlatformPlugin_sleepPolicyHandler};
@@ -1209,6 +1223,27 @@ bool HBFX::isStandbyEnabled(IOPMrootDomain* pm_root, uint32_t &standby_delay, bo
 	
 	pmset_default_mode = (callbackHBFX->latestHibernateMode == (kIOHibernateModeOn | kIOHibernateModeSleep));
 	return standbyEnabled;
+}
+
+//==============================================================================
+
+bool HBFX::getPMSettingNumber(const char *key, uint32_t &value)
+{
+	if (!copyPMSetting || !key)
+		return false;
+
+	OSSymbol *setting = const_cast<OSSymbol *>(OSSymbol::withCString(key));
+	if (!setting)
+		return false;
+
+	OSObject *object = copyPMSetting(IOService::getPMRootDomain(), setting);
+	setting->release();
+	OSNumber *number = OSDynamicCast(OSNumber, object);
+	if (number)
+		value = number->unsigned32BitValue();
+	if (object)
+		object->release();
+	return number != nullptr;
 }
 
 //==============================================================================

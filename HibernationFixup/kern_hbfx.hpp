@@ -57,6 +57,7 @@ private:
 	
 	// return true if standby/autopoweroff is enabled
 	bool isStandbyEnabled(IOPMrootDomain* pm_root, uint32_t &standby_delay, bool &pmset_default_mode);
+	bool getPMSettingNumber(const char *key, uint32_t &value);
 	
 	IOReturn explicitlyCallSetMaintenanceWakeCalendar();
 	
@@ -71,7 +72,6 @@ private:
 	static void         IOPMrootDomain_evaluatePolicy(IOPMrootDomain* that, int stimulus, uint32_t arg);
 	static void         IOPMrootDomain_requestFullWake(IOPMrootDomain* that, uint32_t reason);
 	static IOReturn     IOPMrootDomain_setMaintenanceWakeCalendar(IOPMrootDomain* that, const IOPMCalendarStruct* calendar);
-	static IOReturn     AppleRTC_setupDateTimeAlarm(void *that, void* rtcDateTime);
 	static IOReturn     X86PlatformPlugin_sleepPolicyHandler(void * target, IOPMSystemSleepPolicyVariables * vars, IOPMSystemSleepParameters * params);
 	
 	static int          packA(char *inbuf, uint32_t length, uint32_t buflen);
@@ -89,7 +89,6 @@ private:
 	mach_vm_address_t orgIOPMrootDomain_requestFullWake {};
 	mach_vm_address_t orgIOPMrootDomain_setMaintenanceWakeCalendar {};
 	mach_vm_address_t orgX86PlatformPlugin_sleepPolicyHandler {};
-	mach_vm_address_t orgAppleRTC_setupDateTimeAlarm {};
 	mach_vm_address_t orgPackA {};
 	mach_vm_address_t orgIOPCIBridge_restoreMachineState {};
 	mach_vm_address_t orgIOPCIDevice_extendedConfigWrite16 {};
@@ -118,14 +117,10 @@ private:
 	using t_ml_set_interrupts_enabled = boolean_t (*) (boolean_t enable);
 	t_ml_set_interrupts_enabled ml_set_interrupts_enabled {nullptr};
 	
-	using t_convertDateTimeToSeconds = int64_t (*) (void *rtcDateTime);
-	t_convertDateTimeToSeconds convertDateTimeToSeconds {nullptr};
-	
-	using t_convertSecondsToDateTime = int64_t (*) (int64_t seconds, void *rtcDateTime);
-	t_convertSecondsToDateTime convertSecondsToDateTime {nullptr};
-	
 	using t_checkSystemSleepEnabled = bool (*) (IOPMrootDomain* that);
 	t_checkSystemSleepEnabled checkSystemSleepEnabled {nullptr};
+	using t_copyPMSetting = OSObject * (*) (IOPMrootDomain *that, OSSymbol *key);
+	t_copyPMSetting copyPMSetting {nullptr};
 	
 	bool    correct_pci_config_command {false};
 	
@@ -139,6 +134,10 @@ private:
 	uint32_t    sleepFlags {0};
 	bool        sleepServiceWake {false};
 	bool        wakeCalendarSet {false};
+	int64_t     standbyDeadline {0};
+	bool        standbyDeadlineSet {false};
+	int64_t     standbySleepStart {0};
+	bool        standbySleepStartSet {false};
 	
 	/**
 	 *  Current progress mask
@@ -148,9 +147,8 @@ private:
 			NothingReady = 0,
 			IOPCIFamilyRouted = 1,
 			KernelRouted = 2,
-			AppleRTCRouted = 4,
-			X86PluginRouted = 8,
-			EverythingDone = IOPCIFamilyRouted | KernelRouted | AppleRTCRouted | X86PluginRouted,
+			X86PluginRouted = 4,
+			EverythingDone = IOPCIFamilyRouted | KernelRouted | X86PluginRouted,
 		};
 	};
 	int progressState {ProcessingState::NothingReady};

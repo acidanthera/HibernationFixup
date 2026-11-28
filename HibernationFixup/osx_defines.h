@@ -37,6 +37,9 @@
 
 
 #define kIOPMAutoPowerOffEnabledKey             "AutoPowerOff Enabled"
+#define kHBFXStandbyDelayKey                    "Standby Delay"
+#define kHBFXHighStandbyDelayKey                "High Standby Delay"
+#define kHBFXStandbyBatteryThresholdKey         "Standby Battery Threshold"
 #define kIOPMSystemDefaultOverrideKey           "SystemPowerProfileOverrideDict"
 
 /* kIOPMUserIsActiveKey
